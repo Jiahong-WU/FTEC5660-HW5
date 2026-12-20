@@ -48,10 +48,18 @@ WORKERS = 16        # questions answered at the same time
 
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
-INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
-)
+INITIAL_INSTRUCTIONS = """
+You are an analyst at an equity research desk. You answer questions about a company's annual report using the provided table and notes.
+
+Follow this procedure:
+1. Classify the question into one of these kinds: change, growth, share, by how much, average, ratio.
+2. Find the relevant row(s), year(s), and the table's unit in TABLE and TEXT.
+3. Decide the formula implied by the desk's house style. If the desk's convention is not yet known, start from the literal meaning of the question and use the learned rules from previous corrections.
+4. Write an explicit arithmetic formula using only numeric values from the table. Use + - * / ** ( ) only.
+5. Compute the formula exactly. Do not round early; keep at least 4 decimals.
+6. Give amounts in the units of the table. Give percentages as numbers: 12.5 means 12.5%.
+7. Never invent numbers. If a value is missing, use the closest explicitly stated value in the table or notes.
+"""
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
@@ -61,44 +69,207 @@ number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
+    system = instructions + """
+Reply with JSON only:
+{"formula": "<arithmetic expression using only numbers from the table and + - * / ** ( )>", "answer": <a number>}
+Give amounts in the units of the table (no $ or commas) and percentages as a
+number (12.5 means 12.5%). Do not round early; keep at least 4 decimals.
+Do not use words, units, or round() inside the formula.
+"""
+    user = item["report"] + "\n\nQUESTION: " + item["question"]
+    reply = ask(llm, system, user)
+    obj = parse_json(reply)
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    formula = obj.get("formula")
+    if isinstance(formula, str) and formula.strip():
+        value = calc(formula)
+        if value is not None:
+            return float(value)
+
+    return to_float(obj.get("answer"))
+
+
+def question_kind(question: str) -> str:
+    q = question.lower()
+    if "by how much" in q:
+        return "by how much"
+    if "average" in q:
+        return "average"
+    if "ratio" in q:
+        return "ratio"
+    if "share" in q:
+        return "share"
+    if "growth" in q:
+        return "growth"
+    if "change" in q:
+        return "change"
+    return "other"
+
+
+def pick_diverse_mistakes(rows, max_per_kind=2, max_total=8):
+    buckets = {}
+    for row in rows:
+        if row.get("correct") == 0:
+            kind = question_kind(row.get("question", ""))
+            buckets.setdefault(kind, []).append(row)
+
+    chosen = []
+    index = 0
+    while len(chosen) < max_total:
+        added = False
+        for kind in buckets:
+            if index < len(buckets[kind]):
+                already = sum(
+                    1 for r in chosen
+                    if question_kind(r.get("question", "")) == kind
+                )
+                if already < max_per_kind:
+                    chosen.append(buckets[kind][index])
+                    added = True
+                    if len(chosen) >= max_total:
+                        break
+        if not added:
+            break
+        index += 1
+    return chosen
+
+
+def clean_instructions(text: str) -> str:
+    text = (text or "").strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def has_bad_rounding(text: str) -> bool:
+    low = text.lower()
+    bad_phrases = [
+        "round all answers to one decimal",
+        "round all answers to 1 decimal",
+        "round to one decimal",
+        "round to 1 decimal",
+        "round to one decimal place",
+        "round to 1 decimal place",
+    ]
+    for phrase in bad_phrases:
+        start = 0
+        while True:
+            idx = low.find(phrase, start)
+            if idx == -1:
+                break
+            prefix = low[max(0, idx - 30):idx]
+            if not any(neg in prefix for neg in [
+                "not ", "never ", "don't ", "do not ", "n't "
+            ]):
+                return True
+            start = idx + len(phrase)
+    return False
+
+
+def build_optimizer_prompt(best: str, mistakes: list[dict]) -> str:
+    examples = "\n\n---\n\n".join(mistake_text(row) for row in mistakes)
+    return f"""
+You are improving the instructions of an LLM equity-research analyst.
+
+Current instructions:
+{best}
+
+Below are mistakes on last quarter's answered questions. They cover different question kinds.
+Each example contains the table/notes, the question, the analyst's answer, and the desk's correct answer.
+
+{examples}
+
+Write a new, complete set of instructions for the analyst.
+Requirements:
+- Infer general rules for each question kind (change, growth, share, by how much, average, ratio).
+- Do not hard-code specific table values, company names, row labels, or years.
+- Do not write rules that only fit the examples.
+- Keep rules that already work.
+- Do not tell the analyst to round early or to one decimal. Keep at least 4 decimals.
+- Pay special attention to whether "change"/"growth" is an amount, a total percentage, or an average percentage per year; whether a share change is a percentage-point difference; and whether a ratio is multiplied by 100.
+- Tell the analyst to write an explicit formula using numeric values from the table and compute exactly.
+- Return only the new instructions text, no explanation, no markdown.
+"""
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
-
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
+    best = INITIAL_INSTRUCTIONS
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    best_check, _ = score(llm, best, check)
+    history.append({
+        "round": 0,
+        "check_score": best_check,
+        "kept": True,
+        "instructions": best,
+        "note": "initial instructions",
+    })
+
+    # 预算控制：初始 check 100 次；
+    # 每轮 learn 80 + 最多 2 个候选各 check 100 = 280 次；
+    # 4 轮约 1220 次，低于 MAX_CALLS=1500。
+    rounds_to_run = min(max_rounds, 4)
+    margin = 2.0
+
+    for round_no in range(1, rounds_to_run + 1):
+        _, learn_rows = score(llm, best, learn)
+        wrong = [row for row in learn_rows if row.get("correct") == 0]
+
+        if not wrong:
+            history.append({
+                "round": round_no,
+                "check_score": best_check,
+                "kept": False,
+                "instructions": best,
+                "note": "no mistakes on learn",
+            })
+            break
+
+        mistakes = pick_diverse_mistakes(wrong, max_per_kind=2, max_total=8)
+        prompt = build_optimizer_prompt(best, mistakes)
+
+        candidates = []
+        for _ in range(2):
+            new_text = clean_instructions(
+                ask(llm_creative, "You are an instruction optimizer.", prompt)
+            )
+            if new_text and not has_bad_rounding(new_text):
+                candidates.append(new_text)
+
+        if not candidates:
+            history.append({
+                "round": round_no,
+                "check_score": best_check,
+                "kept": False,
+                "instructions": best,
+                "note": "optimizer returned no valid candidate",
+            })
+            continue
+
+        round_best = None
+        round_score = -1.0
+        for candidate in candidates:
+            candidate_score, _ = score(llm, candidate, check)
+            if candidate_score > round_score:
+                round_score = candidate_score
+                round_best = candidate
+
+        kept = round_best is not None and round_score > best_check + margin
+        if kept:
+            best = round_best
+            best_check = round_score
+
+        history.append({
+            "round": round_no,
+            "check_score": round_score,
+            "kept": kept,
+            "instructions": round_best if round_best is not None else best,
+        })
+
+        if best_check >= 95.0:
+            break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
